@@ -175,6 +175,7 @@ function formatCompact(n) {
 // Draw text with a subtle dark stroke/shadow behind it so it stays legible
 // over the floor. Assumes caller has already set font, textAlign, and fillStyle.
 function drawTextWithHalo(c, text, x, y) {
+  if (c.__noText) return
   const prevLineWidth = c.lineWidth
   const prevStroke = c.strokeStyle
   const prevJoin = c.lineJoin
@@ -203,6 +204,7 @@ function drawTextWithHalo(c, text, x, y) {
 // Caller MUST have already set c.font and c.textAlign = 'center'.
 // opts: { fontPx, textColor, borderColor?, dotColor? }
 function drawNameBadge(c, text, cx, y, opts) {
+  if (c.__noText) return
   const fontPx = opts && opts.fontPx ? opts.fontPx : 10
   const padX = 5
   const padY = 2
@@ -2172,8 +2174,143 @@ function OfficeSettingsPage({ prefs, update }) {
 
 // Status-bar chip: a one-glance summary that is always mounted, so it is also
 // where the optional state-change notifications come from.
+
+// ---------------------------------------------------------------------------
+// Mini oficina en el panel «Resumen» (derecha), arriba del todo. Ese panel no
+// tiene área para plugins: se inserta un nodo propio en .portal-overview-inner
+// con un timer de 2 s (nunca MutationObserver) y se dibuja con drawFrame a ~20 fps.
+// ---------------------------------------------------------------------------
+const MINI = { entries: [], timer: 0, raf: 0, canvas: null, last: 0, t0: 0, mounts: 0,
+  view: { zoom: 1, panX: 0, panY: 0 }, frames: 0, calib: 0 }
+
+function miniRecenter(cv, c, w, h, dpr) {
+  const W = cv.width, H = cv.height
+  const data = c.getImageData(0, 0, W, H).data
+  const br = data[0], bgc = data[1], bb = data[2] // esquina = fondo
+  let x0 = W, y0 = H, x1 = -1, y1 = -1
+  for (let y = 0; y < H; y += 2) {
+    for (let x = 0; x < W; x += 2) {
+      const i = (y * W + x) * 4
+      if (Math.abs(data[i] - br) + Math.abs(data[i + 1] - bgc) + Math.abs(data[i + 2] - bb) > 24) {
+        if (x < x0) x0 = x
+        if (x > x1) x1 = x
+        if (y < y0) y0 = y
+        if (y > y1) y1 = y
+      }
+    }
+  }
+  if (x1 < 0) return
+  const bw = (x1 - x0) / dpr, bh = (y1 - y0) / dpr
+  const cx = (x0 + x1) / 2 / dpr, cy = (y0 + y1) / 2 / dpr
+  const v = MINI.view
+  // Ajusta el tamaño para que la escena llene ~92% del recuadro.
+  const k = Math.min((w * 0.92) / Math.max(1, bw), (h * 0.88) / Math.max(1, bh))
+  if (Math.abs(k - 1) > 0.03) {
+    const nz = Math.max(0.3, Math.min(4, v.zoom * k))
+    MINI.view = zoomAbout(w, h, sceneLayout((MINI.entries || []).length), v, nz, cx, cy)
+    // tras el zoom, el centro de la escena quedó en (cx, cy): llévalo al centro
+    MINI.view.panX += w / 2 - cx
+    MINI.view.panY += h / 2 - cy
+    return
+  }
+  v.panX += w / 2 - cx
+  v.panY += h / 2 - cy
+}
+const MINI_ID = 'o3d-mini-office'
+
+function miniLoop(now) {
+  MINI.raf = 0
+  const cv = MINI.canvas
+  if (!cv || !cv.isConnected) return
+  if (!document.hidden && now - MINI.last > 50) {
+    MINI.last = now
+    try {
+      const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1))
+      const w = Math.floor(cv.clientWidth), h = Math.floor(cv.clientHeight)
+      if (w > 0 && h > 0) {
+        if (cv.width !== Math.floor(w * dpr) || cv.height !== Math.floor(h * dpr)) {
+          cv.width = Math.floor(w * dpr)
+          cv.height = Math.floor(h * dpr)
+        }
+        const c2 = cv.getContext('2d')
+        if (!c2.__noText) {
+          // Solo la escena: sin nombres, globos ni letreros.
+          c2.__noText = true
+          c2.fillText = () => {}
+          c2.strokeText = () => {}
+        }
+        drawFrame(cv, c2, MINI.entries || [], (now - MINI.t0) / 1000, -1, MINI.view)
+        // Centrar: mide dónde quedó dibujada la escena y corrige zoom y paneo.
+        // Varias pasadas al inicio (converge) y luego una cada ~10 s.
+        MINI.frames++
+        if (MINI.calib < 6 ? MINI.frames % 3 === 0 : MINI.frames % 200 === 0) {
+          miniRecenter(cv, c2, w, h, dpr)
+          MINI.calib++
+        }
+      }
+    } catch (err) {
+      // nunca romper la app por la mini oficina
+    }
+  }
+  MINI.raf = requestAnimationFrame(miniLoop)
+}
+
+function ensureMini() {
+  if (document.hidden) return
+  const inner = document.querySelector('.portal-overview-inner')
+  if (!inner) return
+  let box = document.getElementById(MINI_ID)
+  if (box && box.parentElement === inner && inner.firstElementChild === box) {
+    if (!MINI.raf) MINI.raf = requestAnimationFrame(miniLoop)
+    return
+  }
+  if (!box) {
+    box = document.createElement('section')
+    box.id = MINI_ID
+    box.setAttribute('aria-label', 'Oficina')
+    box.style.cssText = 'position:relative;width:100%;margin:0 0 14px 0;cursor:pointer'
+    const cv = document.createElement('canvas')
+    cv.style.cssText = 'display:block;width:100%;height:190px;border-radius:12px;' +
+      'border:1px solid var(--dt-border, rgba(127,127,127,.25))'
+    cv.title = 'Abrir oficina completa'
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.textContent = 'Ver oficina completa ›'
+    // Fuera de la escena, debajo y a la derecha, para no tapar nada.
+    btn.style.cssText = 'display:block;margin:6px 2px 0 auto;border:0;background:transparent;padding:0;' +
+      'font:inherit;font-size:12px;cursor:pointer;' +
+      'color:var(--portal-surface-brand, var(--dt-primary-solid, #6b8afd))'
+    const open = (e) => { e.stopPropagation(); host.navigate(OFFICE_PATH) }
+    btn.addEventListener('click', open)
+    box.addEventListener('click', open)
+    box.appendChild(cv)
+    box.appendChild(btn)
+    MINI.canvas = cv
+  }
+  inner.insertBefore(box, inner.firstChild)
+  if (!MINI.raf) MINI.raf = requestAnimationFrame(miniLoop)
+}
+
+function mountMini() {
+  if (MINI.mounts++ > 0) return
+  MINI.t0 = performance.now()
+  MINI.calib = 0
+  MINI.timer = setInterval(() => { try { ensureMini() } catch (err) {} }, 2000)
+  try { ensureMini() } catch (err) {}
+}
+
+function unmountMini() {
+  if (--MINI.mounts > 0) return
+  clearInterval(MINI.timer)
+  MINI.timer = 0
+  if (MINI.raf) cancelAnimationFrame(MINI.raf)
+  MINI.raf = 0
+  document.getElementById(MINI_ID)?.remove()
+  MINI.canvas = null
+}
+
 function OfficeStatusChip({ ctx, prefs }) {
-  const { pollSeconds, notifyOnChange } = useValue(prefs)
+  const { pollSeconds, notifyOnChange, hideOffline } = useValue(prefs)
   const query = useQuery({
     queryKey: OFFICE_QUERY_KEY,
     queryFn: () => ctx.rest('/state'),
@@ -2185,6 +2322,15 @@ function OfficeStatusChip({ ctx, prefs }) {
   })
   const entries = Array.isArray(query.data) ? query.data : []
   const stats = useMemo(() => summarize(entries), [entries])
+
+  // Mini oficina en el panel Resumen (derecha), arriba del todo.
+  useEffect(() => {
+    MINI.entries = officeView(entries, hideOffline, null).visible
+  }, [entries, hideOffline])
+  useEffect(() => {
+    mountMini()
+    return unmountMini
+  }, [])
 
   // Opt-in: toast when a profile changes state. Seeded from the first payload
   // so enabling the setting (or opening the app) never fires a burst.
@@ -2205,7 +2351,7 @@ function OfficeStatusChip({ ctx, prefs }) {
       if (before && before !== state) {
         host.notify({
           kind: 'info',
-          title: 'Office 3D',
+          title: 'Oficina',
           message: displayName(profile) + ' ahora está ' + (STATE_ES[state] || state),
           action: { label: 'Abrir oficina', onClick: () => host.navigate(OFFICE_PATH) },
         })
@@ -2222,7 +2368,7 @@ function OfficeStatusChip({ ctx, prefs }) {
 
   return jsx(Tip, {
     label:
-      'Office 3D — ' + stats.online + ' en línea · ' + stats.busy + ' trabajando · ' +
+      'Oficina — ' + stats.online + ' en línea · ' + stats.busy + ' trabajando · ' +
       stats.sessions + ' sesi' + (stats.sessions === 1 ? 'ón activa' : 'ones activas'),
     children: jsxs('button', {
       type: 'button',
@@ -2605,7 +2751,7 @@ function OfficePage({ ctx, prefs }) {
         children: [
           jsx('h1', {
             className: 'text-lg font-semibold text-[var(--ui-text-secondary)]',
-            children: 'Office 3D',
+            children: 'Oficina',
           }),
           jsx('span', {
             className: 'text-xs text-[var(--ui-text-tertiary)]',
@@ -2625,7 +2771,7 @@ function OfficePage({ ctx, prefs }) {
 // ---------------------------------------------------------------------------
 export default {
   id: 'office-3d',
-  name: 'Office 3D',
+  name: 'Oficina',
   defaultEnabled: true,
   register(c) {
     const ctx = c
@@ -2667,7 +2813,7 @@ export default {
       area: PALETTE_AREA,
       data: {
         id: 'office-3d.open.row',
-        label: 'Abrir Office 3D',
+        label: 'Abrir oficina',
         keywords: ['oficina', 'office', 'profiles', 'agents', 'busy', 'desk'],
         // Render the live keybind combo as the row's hotkey hint.
         action: 'office-3d.open',
@@ -2679,7 +2825,7 @@ export default {
       area: KEYBINDS_AREA,
       data: {
         id: 'office-3d.open',
-        label: 'Abrir Office 3D',
+        label: 'Abrir oficina',
         category: 'view',
         defaults: ['mod+shift+o'],
         run: openOffice,
@@ -2689,7 +2835,7 @@ export default {
     // loads on hosts that predate ctx.registerSettingsPage.
     ctx.registerSettingsPage?.({
       id: 'settings',
-      title: 'Office 3D',
+      title: 'Oficina',
       icon: 'organization',
       order: 0,
       render: () => jsx(OfficeSettingsPage, { prefs, update }),
